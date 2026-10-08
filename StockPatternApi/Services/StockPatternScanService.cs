@@ -58,6 +58,14 @@ public sealed class StockPatternScanService
     private const int WashoutLookbackMaxSessions = 12;
     private const double WashoutMinAtrMult = 1.5;
     private const double WashoutMinPct = 0.015;
+    // B watchlist tier: 1.5 <= R:R < 2 publishes as "B ..." (never A+/Good). R:R >= 2 keeps A+/Good.
+    private const double WatchlistMinRewardToRisk = 1.5;
+    // Washout reclaim level: close above 38.2% retrace of the washout range (was 50% midpoint).
+    private const double WashoutReclaimRetrace = 0.382;
+    // Uptrend context (pullback in uptrend): daily close > rising 50-day SMA and wedge low above it.
+    private const int UptrendSmaPeriod = 50;
+    private const int UptrendSmaSlopeSessions = 10;
+    private const int WedgeLookbackBars = 16; // matches WedgePatternDetector.Lookback
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -205,11 +213,26 @@ public sealed class StockPatternScanService
                 var dedupedRaw = DeduplicateByTickerDay(foundForTicker);
                 allRawSetups.AddRange(dedupedRaw);
 
-                var quality = dedupedRaw
+                var gated = dedupedRaw
                     .Where(s => PassesActionablePublishGate(s, lastClose, latestTwoSessions))
                     .Where(PassesBreakoutVolumeGate)
-                    .Where(s => PassesWashoutReclaimGate(s, history, lastClose))
                     .ToList();
+
+                // Context gate: washout-reclaim (38.2%) OR pullback in a daily uptrend.
+                // Daily bars are fetched lazily, only when a candidate needs the uptrend check.
+                var quality = new List<StockSetups>();
+                List<GetHistoricalData>? daily = null;
+                foreach (var candidate in gated)
+                {
+                    if (!PassesWashoutReclaimGate(candidate, history, lastClose))
+                    {
+                        daily ??= await FetchYahooDailySafeAsync(_http, ticker, cancellationToken);
+                        if (!PassesUptrendContextGate(candidate, history, daily))
+                            continue;
+                    }
+                    ApplyWatchlistTier(candidate);
+                    quality.Add(candidate);
+                }
 
                 if (quality.Count > 0)
                 {
@@ -248,9 +271,9 @@ public sealed class StockPatternScanService
             {
                 generatedAt = DateTime.Now,
                 source = "StockPatternAPIBot via Yahoo Finance chart API (not Financial Modeling Prep)",
-                pattern = "Falling Wedge (washout-reclaim quality + breakout vol>=1.5xMA + actionable window + failed-break; PDF washout-reclaim / freefall-under-mid rejected)",
+                pattern = "Falling Wedge (washout-reclaim >=38.2% OR pullback in daily uptrend [close > rising 50SMA, wedge low above it] + breakout vol>=1.5xMA + actionable window + failed-break)",
                 interval = "30m",
-                mode = $"as-of last {AsOfSessionCount} sessions; publish held Breakouts (R:R>={FormingMinRewardToRisk}, no RR soft) + A+/Good forming (R:R>={FormingMinRewardToRisk}, last {FormingMaxAgeSessions} sessions); rank Breakouts then Date then R:R; top {PublishCap}",
+                mode = $"as-of last {AsOfSessionCount} sessions; publish held Breakouts + A+/Good forming (last {FormingMaxAgeSessions} sessions) with R:R>={FormingMinRewardToRisk}; R:R {WatchlistMinRewardToRisk}-{FormingMinRewardToRisk} and soft-RR breakouts publish as B watchlist (never A+); rank Breakouts then Date then R:R; top {PublishCap}",
                 tickerCount = distinct.Length,
                 rawSetupCount = rawLatestSetups.Count,
                 setupCount = latestSetups.Count,
@@ -293,6 +316,7 @@ public sealed class StockPatternScanService
 
         var inserted = 0;
         var duplicates = 0;
+        var existingTickerDays = new HashSet<(string Ticker, DateTime Day)>();
         if (dbContext != null)
         {
             try
@@ -300,6 +324,7 @@ public sealed class StockPatternScanService
                 var persistResult = await PersistSetupsAsync(dbContext, latestSetups, cancellationToken);
                 inserted = persistResult.Inserted;
                 duplicates = persistResult.Duplicates;
+                existingTickerDays = persistResult.ExistingTickerDays;
                 Console.WriteLine(
                     $"Database persistence complete. Inserted={persistResult.Inserted}; skipped duplicates={persistResult.Duplicates}.");
             }
@@ -317,7 +342,10 @@ public sealed class StockPatternScanService
         {
             try
             {
-                SendSummaryEmail(latestSetups, DateTime.Now);
+                // Only NEW setups: skip any ticker+setup day already stored before this run.
+                SendSummaryEmail(
+                    latestSetups.Where(s => !existingTickerDays.Contains((s.Ticker.ToUpperInvariant(), s.Date.Date))),
+                    DateTime.Now);
                 Console.WriteLine("Email sent via EmailService to configured EMAIL_TO.");
             }
             catch (Exception ex)
@@ -413,7 +441,11 @@ public sealed class StockPatternScanService
         return new StockPatternDbContext(options);
     }
 
-    private static async Task<(int Inserted, int Duplicates)> PersistSetupsAsync(
+    /// <summary>
+    /// Insert the latest setup per ticker, skipping any ticker that already has a row for the same
+    /// setup day (any bar that day, finalized or not) so re-detections never insert twice.
+    /// </summary>
+    private static async Task<(int Inserted, int Duplicates, HashSet<(string Ticker, DateTime Day)> ExistingTickerDays)> PersistSetupsAsync(
         StockPatternDbContext dbContext,
         IEnumerable<StockSetups> setups,
         CancellationToken cancellationToken = default)
@@ -423,7 +455,7 @@ public sealed class StockPatternScanService
             .Select(group => group.OrderByDescending(s => s.Date).First())
             .ToList();
         if (candidates.Count == 0)
-            return (0, 0);
+            return (0, 0, []);
 
         var tickers = candidates.Select(s => s.Ticker).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var existing = await dbContext.SPA_StockSetups
@@ -432,11 +464,11 @@ public sealed class StockPatternScanService
             .Select(s => new { s.Ticker, s.Date })
             .ToListAsync(cancellationToken);
         var existingKeys = existing
-            .Select(s => (s.Ticker, s.Date))
+            .Select(s => (Ticker: s.Ticker.ToUpperInvariant(), Day: s.Date.Date))
             .ToHashSet();
 
         var newRows = candidates
-            .Where(s => !existingKeys.Contains((s.Ticker, s.Date)))
+            .Where(s => !existingKeys.Contains((s.Ticker.ToUpperInvariant(), s.Date.Date)))
             .Select(CloneSetup)
             .ToList();
         if (newRows.Count > 0)
@@ -445,7 +477,7 @@ public sealed class StockPatternScanService
             await dbContext.SaveChangesAsync(cancellationToken);
         }
 
-        return (newRows.Count, candidates.Count - newRows.Count);
+        return (newRows.Count, candidates.Count - newRows.Count, existingKeys);
     }
 
     private static StockSetups CloneSetup(StockSetups source) => new()
@@ -496,8 +528,9 @@ public sealed class StockPatternScanService
         signal.Contains("RR soft", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Publish only actionable setups: held Breakouts with R:R &gt;= 2 (no RR soft),
-    /// or fresh A+/Good forming with R:R &gt;= 2. OK forming and soft-RR breakouts are dropped.
+    /// Publish actionable setups: held Breakouts or fresh A+/Good forming with R:R &gt;= 1.5.
+    /// R:R 1.5-2 (and soft-RR breakouts) are relabeled B watchlist by <see cref="ApplyWatchlistTier"/>.
+    /// OK-quality forming setups are dropped.
     /// </summary>
     internal static bool PassesActionablePublishGate(
         StockSetups setup,
@@ -506,17 +539,15 @@ public sealed class StockPatternScanService
     {
         if (IsBreakoutSignal(setup.Signal))
         {
-            // Soft-RR breakouts are diagnostic only - never actionable publish / never label as A+.
-            if (IsSoftRrSignal(setup.Signal))
-                return false;
-            if (setup.RewardToRisk < FormingMinRewardToRisk)
+            // Soft-RR breakouts may publish only as B watchlist (R:R >= 1.5) - never A+.
+            if (setup.RewardToRisk < WatchlistMinRewardToRisk)
                 return false;
             return latestFullSeriesClose >= setup.BreakoutPrice;
         }
 
         if (IsSetupSignal(setup.Signal))
         {
-            if (setup.RewardToRisk < FormingMinRewardToRisk)
+            if (setup.RewardToRisk < WatchlistMinRewardToRisk)
                 return false;
             if (!IsAPlusOrGood(setup.Signal))
                 return false; // drop OK
@@ -599,14 +630,70 @@ public sealed class StockPatternScanService
         if (depth < minDepth)
             return false;
 
-        var midpoint = (washoutLow + swingHigh) / 2.0;
-        _ = latestFullSeriesClose; // call-site compatibility; PDF reclaim is midpoint-based
+        var reclaimLevel = washoutLow + WashoutReclaimRetrace * (swingHigh - washoutLow);
+        _ = latestFullSeriesClose; // call-site compatibility
 
-        // PDF washout-reclaim (Trade Pro Elite Ch.3): price must be back above washout midpoint.
-        // Reject freefall / cliffâ†’base / ongoing downtrend still under the mid (FSLR-class),
-        // even if labeled a soft breakout under that level. No invented indicator filters.
-        var reclaim = setup.Close > midpoint;
+        // Washout-reclaim: price must be back above the 38.2% retrace of the washout range.
+        // Freefall / cliff->base still under that level is rejected unless it is a pullback
+        // in a daily uptrend (see PassesUptrendContextGate).
+        var reclaim = setup.Close > reclaimLevel;
         return reclaim;
+    }
+
+    /// <summary>
+    /// Pullback in uptrend: setup close above a rising daily 50-day SMA (vs 10 sessions earlier)
+    /// and the wedge low (last 16 30m bars) holding above that SMA. Setup close stands in for
+    /// the setup day's daily close.
+    /// </summary>
+    internal static bool PassesUptrendContextGate(
+        StockSetups setup,
+        IReadOnlyList<GetHistoricalData> history,
+        IReadOnlyList<GetHistoricalData> daily)
+    {
+        var closes = daily
+            .Where(d => d.Date.Date < setup.Date.Date)
+            .OrderBy(d => d.Date)
+            .Select(d => d.Close)
+            .ToList();
+        closes.Add(setup.Close);
+        if (closes.Count < UptrendSmaPeriod + UptrendSmaSlopeSessions)
+            return false;
+
+        var sma = closes.TakeLast(UptrendSmaPeriod).Average();
+        var smaPrior = closes.SkipLast(UptrendSmaSlopeSessions).TakeLast(UptrendSmaPeriod).Average();
+        if (setup.Close <= sma || sma <= smaPrior)
+            return false;
+
+        var wedgeBars = history.Where(h => h.Date <= setup.Date).TakeLast(WedgeLookbackBars).ToList();
+        if (wedgeBars.Count == 0)
+            return false;
+        return wedgeBars.Min(h => h.Low) > sma;
+    }
+
+    /// <summary>R:R below 2 (or soft-RR breakout) publishes as B watchlist - never A+/Good.</summary>
+    internal static void ApplyWatchlistTier(StockSetups setup)
+    {
+        if (setup.RewardToRisk >= FormingMinRewardToRisk && !IsSoftRrSignal(setup.Signal))
+            return;
+        setup.Signal = IsBreakoutSignal(setup.Signal)
+            ? "B Falling Wedge Breakout (RR soft)"
+            : "B Falling Wedge Setup";
+    }
+
+    private static async Task<List<GetHistoricalData>> FetchYahooDailySafeAsync(
+        HttpClient http,
+        string ticker,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FetchYahoo30mAsync(http, ticker, DateTime.MinValue, cancellationToken, interval: "1d", range: "1y");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Console.WriteLine($"  {ticker}: daily bars unavailable for uptrend check ({ex.Message})");
+            return [];
+        }
     }
 
     private static List<StockSetups> DeduplicateByTickerDay(IEnumerable<StockSetups> setups) =>
@@ -629,10 +716,12 @@ public sealed class StockPatternScanService
         HttpClient http,
         string ticker,
         DateTime startDate,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string interval = "30m",
+        string range = "1mo")
     {
         var url =
-            $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(ticker)}?interval=30m&range=1mo&includePrePost=false";
+            $"https://query1.finance.yahoo.com/v8/finance/chart/{Uri.EscapeDataString(ticker)}?interval={interval}&range={range}&includePrePost=false";
         using var resp = await http.GetAsync(url, cancellationToken);
         var body = await resp.Content.ReadAsStringAsync(cancellationToken);
         if (!resp.IsSuccessStatusCode)
