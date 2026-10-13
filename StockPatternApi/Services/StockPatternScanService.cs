@@ -1,4 +1,4 @@
-﻿using System.Net.Http.Headers;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -129,6 +129,8 @@ public sealed class StockPatternScanService
         if (string.Equals(skipEmailEnv, "1", StringComparison.OrdinalIgnoreCase)
             || string.Equals(skipEmailEnv, "true", StringComparison.OrdinalIgnoreCase))
             options.SendEmail = false;
+            var noPersist = string.Equals(Environment.GetEnvironmentVariable("SPA_NO_PERSIST"), "1", StringComparison.OrdinalIgnoreCase);
+            if (noPersist) { options.WriteJson = false; Console.WriteLine("SPA_NO_PERSIST=1: silent run (no DB writes, no results JSON)."); }
         var distinct = (options.Tickers != null && options.Tickers.Count > 0)
             ? options.Tickers.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(t => t).ToArray()
             : StockSymbols.DistinctOrdered();
@@ -164,6 +166,7 @@ public sealed class StockPatternScanService
 
         var allRawSetups = new List<StockSetups>();
         var allSetups = new List<StockSetups>();
+        var coilCandidates = new List<(StockSetups Setup, double Score)>();
         var errors = new List<ScanError>();
         var lookbackStart = DateTime.UtcNow.Date.AddDays(-(options.Lookback + 50));
 
@@ -224,6 +227,10 @@ public sealed class StockPatternScanService
                 List<GetHistoricalData>? daily = null;
                 foreach (var candidate in gated)
                 {
+                    // Invalidated: latest close already below the stop - never publish/email.
+                    if (lastClose < candidate.StopLoss)
+                        continue;
+
                     if (!PassesWashoutReclaimGate(candidate, history, lastClose))
                     {
                         daily ??= await FetchYahooDailySafeAsync(_http, ticker, cancellationToken);
@@ -231,6 +238,12 @@ public sealed class StockPatternScanService
                             continue;
                     }
                     ApplyWatchlistTier(candidate);
+                    // B-tier falling wedges are never persisted or emailed (Michael, 2026-10-13).
+                    if (candidate.Signal.StartsWith("B Falling Wedge", StringComparison.Ordinal))
+                        continue;
+                    // Label only (after all gates): close already through entry without breakout volume -> "Triggered", not "Setup".
+                    if (!IsBreakoutSignal(candidate.Signal) && candidate.Close >= candidate.BreakoutPrice)
+                        candidate.Signal = candidate.Signal.Replace("Setup", "Triggered");
                     quality.Add(candidate);
                 }
 
@@ -249,6 +262,19 @@ public sealed class StockPatternScanService
                 {
                     Console.WriteLine($"  {ticker}: no setup");
                 }
+
+                // Coil & Go (additional path): only when the falling-wedge path published nothing for this ticker today.
+                if (!quality.Any(q => q.Date.Date == history[^1].Date.Date))
+                {
+                    var coil = DetectCoilAndGo(ticker, history);
+                    if (coil != null)
+                    {
+                        daily ??= await FetchYahooDailySafeAsync(_http, ticker, cancellationToken);
+                        ApplyCoilTier(coil.Value.Setup, daily);
+                        coilCandidates.Add(coil.Value);
+                        Console.WriteLine($"  {ticker}: {coil.Value.Setup.Signal} @ {coil.Value.Setup.Date:u} entry={coil.Value.Setup.BreakoutPrice:F2} stop={coil.Value.Setup.StopLoss:F2} target={coil.Value.Setup.TakeProfit:F2} R:R={coil.Value.Setup.RewardToRisk}");
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -261,6 +287,15 @@ public sealed class StockPatternScanService
 
         var rawLatestSetups = DeduplicateByTickerDay(allRawSetups);
         var latestSetups = RankAndCapPublished(DeduplicateByTickerDay(allSetups), PublishCap);
+        var coilTop = coilCandidates
+            .OrderByDescending(c => c.Setup.Trend)
+            .ThenBy(c => c.Score)
+            .Select(c => c.Setup)
+            .Where(c => !latestSetups.Any(s => s.Ticker.Equals(c.Ticker, StringComparison.OrdinalIgnoreCase)))
+            .Take(CoilPublishCap)
+            .ToList();
+        Console.WriteLine($"Coil & Go: candidates={coilCandidates.Count} -> published={coilTop.Count} (cap {CoilPublishCap}).");
+        latestSetups.AddRange(coilTop);
 
         Console.WriteLine(
             $"Quality filter: raw(deduped)={rawLatestSetups.Count} -> published={latestSetups.Count} (cap {PublishCap}).");
@@ -317,6 +352,13 @@ public sealed class StockPatternScanService
         var inserted = 0;
         var duplicates = 0;
         var existingTickerDays = new HashSet<(string Ticker, DateTime Day)>();
+        if (noPersist)
+        {
+            foreach (var s in latestSetups)
+                Console.WriteLine($"DRYRUN {s.Ticker,-6} {s.Date:yyyy-MM-dd HH:mm} {s.Signal,-32} entry={s.BreakoutPrice:F2} stop={s.StopLoss:F2} target={s.TakeProfit:F2} R:R={s.RewardToRisk}");
+            if (dbContext != null) await dbContext.DisposeAsync();
+            dbContext = null;
+        }
         if (dbContext != null)
         {
             try
@@ -508,10 +550,158 @@ public sealed class StockPatternScanService
 
     private void SendSummaryEmail(IEnumerable<StockSetups> setups, DateTime generatedAt)
     {
-        // EMAIL only: same Eastern calendar day forming bars (UI Watchlist stays rolling 24h).
-        setups = setups.Where(s => OpenSetupsQuery.IsSameCalendarDayEt(s.Date, generatedAt));
-        var orderedSetups = RankAndCapPublished(setups, PublishCap);
+        // EMAIL only: setup bars within the last 24h (UI Watchlist has no age limit).
+        setups = setups.Where(s => OpenSetupsQuery.IsWithinAgeWindow(s.Date, generatedAt));
+        var list = setups.ToList();
+        var orderedSetups = RankAndCapPublished(list.Where(s => !IsCoilSignal(s.Signal)), PublishCap)
+            .Concat(list.Where(s => IsCoilSignal(s.Signal)).OrderByDescending(s => s.Trend).ThenByDescending(s => s.Date).Take(CoilPublishCap))
+            .ToList();
         _email.SendSetupsDigest(orderedSetups, generatedAt);
+    }
+
+
+    // ---------------- Coil & Go (additional detection path; falling-wedge path unchanged) ----------------
+    // Prior up-move, then tight converging consolidation on drying volume holding the 8/21 EMA cloud,
+    // price still inside the consolidation. Entry = buy-stop above the upper line; stop = wedge low - 0.5 ATR;
+    // target = max(1.5R, min(2R, 1.5x wedge height)). No flags in the last trading hour. Top 10 per scan.
+    internal const string CoilSignalPrefix = "Coil & Go";
+    private const int CoilPublishCap = 5;
+    private const double CoilInsideAtr = 0.5;      // close may sit up to 0.5 ATR above the upper line
+    private const double CoilMaxDryVol = 1.3;      // consolidation avg volume < 1.3x prior 20-bar MA
+    private const int CoilPriorMoveBars = 40;      // prior up-move lookback (30m bars)
+    private const double CoilPriorMoveMinVol = 0.6;
+    private const double CoilPriorMoveMinAtr = 2.0;
+    private const double CoilPriorMoveMinPct = 0.012;
+    private const double CoilMaxRetrace = 0.2;     // consolidation low must hold above 20% of the prior move
+    private static readonly int[] CoilWindows = [6, 8, 10, 12];
+
+    internal static bool IsCoilSignal(string signal) =>
+        signal.StartsWith(CoilSignalPrefix, StringComparison.OrdinalIgnoreCase);
+
+    private static double[] Ema(IReadOnlyList<double> v, int n)
+    {
+        var o = new double[v.Count];
+        if (v.Count == 0) return o;
+        double k = 2.0 / (n + 1), e = v[0];
+        for (int i = 0; i < v.Count; i++) { e = v[i] * k + e * (1 - k); o[i] = e; }
+        return o;
+    }
+
+    private static (double Slope, double Intercept) Fit(IReadOnlyList<double> y)
+    {
+        int n = y.Count; double mx = (n - 1) / 2.0, my = y.Average(), num = 0, den = 0;
+        for (int x = 0; x < n; x++) { num += (x - mx) * (y[x] - my); den += (x - mx) * (x - mx); }
+        var s = den == 0 ? 0 : num / den;
+        return (s, my - s * mx);
+    }
+
+    /// <summary>Latest-session Coil &amp; Go flag for a ticker (null if none). Score: lower ranks higher.</summary>
+    internal static (StockSetups Setup, double Score)? DetectCoilAndGo(string ticker, IReadOnlyList<GetHistoricalData> b)
+    {
+        if (b.Count < 80) return null;
+        var C = b.Select(x => x.Close).ToArray();
+        var V = b.Select(x => (double)x.Volume).ToArray();
+        var e8 = Ema(C, 8); var e21 = Ema(C, 21);
+        var tr = new double[b.Count];
+        tr[0] = b[0].High - b[0].Low;
+        for (int i = 1; i < b.Count; i++)
+            tr[i] = Math.Max(b[i].High - b[i].Low, Math.Max(Math.Abs(b[i].High - b[i - 1].Close), Math.Abs(b[i].Low - b[i - 1].Close)));
+        var atr = Ema(tr, 14);
+        var lastDay = b[^1].Date.Date;
+
+        for (int i = b.Count - 1; i >= 0 && b[i].Date.Date == lastDay; i--)
+        {
+            if (b[i].Date.Hour >= 15) continue; // no last-hour flags
+            foreach (var W in CoilWindows)
+            {
+                int ws = i - W + 1, ps = ws - CoilPriorMoveBars;
+                if (ps - 20 < 0) continue;
+                var hs = new double[W]; var ls = new double[W];
+                for (int k = 0; k < W; k++) { hs[k] = b[ws + k].High; ls[k] = b[ws + k].Low; }
+                var (hsl, hi) = Fit(hs); var (lsl, _) = Fit(ls);
+                if (hs[0] <= ls[0]) continue;
+                double tight = (hs[^1] - ls[^1]) / (hs[0] - ls[0]);
+                if (!(hsl < 0 && lsl > hsl && tight < 0.8 && hs.TakeLast(3).Max() < hs.Take(3).Max())) continue;
+                double upN = hsl * W + hi;
+                if (C[i] >= upN + CoilInsideAtr * atr[i]) continue;
+
+                double ilo = double.MaxValue, ihi = double.MinValue; int iloI = 0, ihiI = 0; double impVol = 0;
+                for (int k = ps; k < ws; k++)
+                {
+                    if (b[k].Low < ilo) { ilo = b[k].Low; iloI = k; }
+                    if (b[k].High > ihi) { ihi = b[k].High; ihiI = k; }
+                    impVol += V[k];
+                }
+                double pole = ihi - ilo;
+                if (!(ihiI > iloI && pole >= Math.Max(CoilPriorMoveMinAtr * atr[ws - 1], CoilPriorMoveMinPct * ihi))) continue;
+                double ma = 0; for (int k = ws - 20; k < ws; k++) ma += V[k]; ma /= 20;
+                if (ma <= 0 || impVol / CoilPriorMoveBars < CoilPriorMoveMinVol * ma) continue;
+                double wl = ls.Min();
+                if (wl < ilo + CoilMaxRetrace * pole || hs.Max() > ihi * 1.003) continue;
+                double wv = 0; for (int k = ws; k <= i; k++) wv += V[k];
+                if (wv / W / ma >= CoilMaxDryVol) continue;
+                if (!(e8[i] > e21[i] || C[i] > e21[i])) continue;
+
+                double entry = Math.Max(upN, C[i]) + 0.1 * atr[i];
+                double stop = wl - 0.5 * atr[i];
+                double risk = entry - stop;
+                if (risk <= 0 || risk / entry > 0.05) continue;
+                double wh = hs[0] - ls[0];
+                double target = entry + Math.Max(1.5 * risk, Math.Min(2 * risk, 1.5 * wh));
+
+                // Still actionable now: not stopped out and not already at target since the flag bar.
+                bool dead = false;
+                for (int k = i + 1; k < b.Count; k++)
+                    if (b[k].Low <= stop || b[k].High >= target) { dead = true; break; }
+                if (dead) continue;
+
+                var setup = new StockSetups
+                {
+                    Ticker = ticker,
+                    Date = b[i].Date,
+                    Close = C[i],
+                    High = b[i].High,
+                    Low = b[i].Low,
+                    Volume = b[i].Volume,
+                    VolMA = Math.Round(ma, 2),
+                    Trend = false,
+                    Setup = true,
+                    Signal = $"{CoilSignalPrefix} B",
+                    ResistanceLevel = Math.Round(upN, 4),
+                    BreakoutPrice = Math.Round(entry, 4),
+                    IsFinalized = false,
+                    Compression = Math.Round(1 - tight, 4),
+                    HighSlope = Math.Round(hsl, 6),
+                    LowSlope = Math.Round(lsl, 6),
+                    SmoothedATR = Math.Round(atr[i], 4),
+                    StopLoss = Math.Round(stop, 4),
+                    TakeProfit = Math.Round(target, 4),
+                    RiskPerShare = Math.Round(risk, 4),
+                    RewardPerShare = Math.Round(target - entry, 4),
+                    RewardToRisk = Math.Round((target - entry) / risk, 2)
+                };
+                // Rank: closer to breakout and stronger prior move first.
+                double score = (upN - C[i]) / atr[i] - 0.3 * pole / atr[i];
+                return (setup, score);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Tier A when daily close &gt; rising 50-day SMA (vs 10 sessions earlier).</summary>
+    internal static void ApplyCoilTier(StockSetups s, IReadOnlyList<GetHistoricalData> daily)
+    {
+        var closes = daily.Where(d => d.Date.Date < s.Date.Date).OrderBy(d => d.Date).Select(d => d.Close).ToList();
+        closes.Add(s.Close);
+        bool up = false;
+        if (closes.Count >= UptrendSmaPeriod + UptrendSmaSlopeSessions)
+        {
+            var sma = closes.TakeLast(UptrendSmaPeriod).Average();
+            var prior = closes.SkipLast(UptrendSmaSlopeSessions).TakeLast(UptrendSmaPeriod).Average();
+            up = s.Close > sma && sma > prior;
+        }
+        s.Trend = up;
+        s.Signal = $"{CoilSignalPrefix} {(up ? "A" : "B")}";
     }
 
     internal static bool IsBreakoutSignal(string signal) =>
@@ -537,6 +727,10 @@ public sealed class StockPatternScanService
         double latestFullSeriesClose,
         IReadOnlySet<DateTime> latestTwoSessionDays)
     {
+        // Stale: signal-bar close already at/above the stored take-profit - never publish/email.
+        if (setup.Close >= setup.TakeProfit)
+            return false;
+
         if (IsBreakoutSignal(setup.Signal))
         {
             // Soft-RR breakouts may publish only as B watchlist (R:R >= 1.5) - never A+.

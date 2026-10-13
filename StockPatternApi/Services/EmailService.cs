@@ -38,7 +38,8 @@ namespace StockPatternApi.Services
         /// </summary>
         public void SendSetupsDigest(IEnumerable<StockSetups> setups, DateTime generatedAt, string? subtitle = null)
         {
-            var list = setups?.ToList() ?? new List<StockSetups>();
+            // B Falling Wedge setups are never emailed (Michael, 2026-10-13).
+            var list = setups?.Where(s => !(s.Signal ?? "").StartsWith("B Falling Wedge", StringComparison.Ordinal)).ToList() ?? new List<StockSetups>();
             int count = list.Count;
             string datePart = generatedAt.ToString("M/d/yyyy");
             string subject = $"Surrender Flow — Setups for {datePart}";

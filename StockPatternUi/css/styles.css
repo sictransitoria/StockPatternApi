@@ -364,3 +364,9 @@ body.page-app {
   background: #198754;
   border-color: #198754;
 }
+
+/* Setup status tints (override base row background) */
+.setups-table tbody tr.table-success, .setups-table tbody tr.table-success:nth-child(even) { background: #d1e7dd; }
+.setups-table tbody tr.table-warning, .setups-table tbody tr.table-warning:nth-child(even) { background: #fff3cd; }
+.setups-table tbody tr.table-success:hover { background: #badbcc; }
+.setups-table tbody tr.table-warning:hover { background: #ffe69c; }

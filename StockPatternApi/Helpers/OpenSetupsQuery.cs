@@ -52,15 +52,13 @@ public static class OpenSetupsQuery
     }
 
     /// <summary>
-    /// Open setups for UI: unfinalized, within 24h, and without an inactive FinalResults row.
+    /// Open setups for UI: unfinalized and without an inactive FinalResults row (no age limit).
     /// Does NOT clamp to same calendar day — overnight opens stay visible.
     /// </summary>
     public static IQueryable<StockSetups> Watchlist(StockPatternDbContext db, DateTime? now = null)
     {
-        var cutoff = Cutoff(now);
         return db.SPA_StockSetups
             .Where(s => !s.IsFinalized)
-            .Where(s => s.Date >= cutoff)
             .Where(s => !db.SPA_FinalResults.Any(f => f.StockSetupId == s.Id && !f.IsActive));
     }
 }

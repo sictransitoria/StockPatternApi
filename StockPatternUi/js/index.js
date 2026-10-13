@@ -8,6 +8,14 @@ $(document).ready(function () {
 
   getAllSetups(baseURL);
 
+  // Sortable headers (Date, Signal): click toggles asc/desc; default Date desc, then Signal.
+  $(document).on("click", "th.sortable", function () {
+    const key = $(this).data("sort");
+    if (setupSort.key === key) setupSort.dir = setupSort.dir === "desc" ? "asc" : "desc";
+    else { setupSort.key = key; setupSort.dir = key === "date" ? "desc" : "asc"; }
+    renderSetups();
+  });
+
   $(document).on("click", "#stockSetupTableBody tr", function () {
     const rowData = {
       ticker: $(this).children().eq(0).text(),
@@ -125,6 +133,67 @@ function updateEmptyState(rowCount) {
   }
 }
 
+// Status color: Setup = green (below entry), Triggered = amber (close >= entry). Close >= target rows are filtered server-side.
+function setupStatus(item) {
+  const close = Number(item.close), entry = Number(item.breakoutPrice);
+  if (close >= entry)
+    return { label: "Triggered", badge: "bg-warning text-dark", row: "table-warning", tip: "Close is through entry" };
+  return { label: "Setup", badge: "bg-success", row: "table-success", tip: "Below entry - waiting for breakout" };
+}
+
+// Sort state + cached data for the setups table.
+let setupData = [];
+const setupSort = { key: "date", dir: "desc" };
+
+function setupDay(item) {
+  const d = new Date(item.date);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+function setupSignalKey(item) {
+  return (setupStatus(item).label + " " + (item.signal || "")).toLowerCase();
+}
+// Pinned: A+ Falling Wedge signal (e.g. "A+ Falling Wedge Triggered") whose status is Triggered. Always on top.
+function isPinnedSetup(item) {
+  return /^A\+ Falling Wedge/i.test(String(item.signal || "")) && setupStatus(item).label === "Triggered";
+}
+function compareSetups(a, b) {
+  const pin = (isPinnedSetup(b) ? 1 : 0) - (isPinnedSetup(a) ? 1 : 0);
+  if (pin) return pin;
+  const byDate = setupDay(a) - setupDay(b);
+  const bySignal = setupSignalKey(a).localeCompare(setupSignalKey(b));
+  const byTime = new Date(a.date) - new Date(b.date);
+  const m = setupSort.dir === "desc" ? -1 : 1;
+  if (setupSort.key === "signal") return m * bySignal || -byDate || -byTime;
+  return m * byDate || bySignal || m * byTime;
+}
+
+function renderSetups() {
+  const items = setupData.filter(function (item) { return !item.isFinalized; }).sort(compareSetups);
+  let rows = "";
+  $.each(items, function (index, item) {
+    const dateStr = new Date(item.date).toLocaleString();
+    const st = setupStatus(item);
+    rows += "<tr class='stockSetupID_" + item.id + " " + st.row + "' title='" + st.tip + "'>";
+    rows += "<td class='ticker-cell'>" + item.ticker + "</td>";
+    rows += "<td>" + dateStr + "</td>";
+    rows += "<td class='text-end'>" + Number(item.riskPerShare).toFixed(2) + "</td>";
+    rows += "<td class='text-end'>" + Number(item.rewardPerShare).toFixed(2) + "</td>";
+    rows += "<td class='text-end rr-cell'><strong>" + Number(item.rewardToRisk).toFixed(2) + "</strong></td>";
+    rows += "<td class='text-end'>" + Number(item.takeProfit).toFixed(2) + "</td>";
+    rows += "<td class='text-end'>" + Number(item.stopLoss).toFixed(2) + "</td>";
+    rows += "<td><span class='badge " + st.badge + " me-1'>" + st.label + "</span>" + (String(item.signal).startsWith("Coil & Go") ? "<span class='badge bg-info text-dark me-1'>Coil &amp; Go</span>" : "") + item.signal + "</td>";
+    rows += "</tr>";
+  });
+  $("#stockSetupTableBody").html(rows);
+  $("th.sortable .sort-ind").text("");
+  $("th.sortable[data-sort='" + setupSort.key + "'] .sort-ind").text(setupSort.dir === "desc" ? "\u25BC" : "\u25B2");
+
+  const rowCount = items.length;
+  console.log("Total Setups: " + rowCount);
+  document.getElementById("setupCount").innerText = rowCount;
+  updateEmptyState(rowCount);
+}
+
 function getAllSetups(baseURL) {
   const webMethod = baseURL + "/api/Stock/getAllExistingSetups";
   $("#getStockSetupsLoader").show();
@@ -133,29 +202,8 @@ function getAllSetups(baseURL) {
     url: webMethod,
     contentType: "application/json; charset=utf-8",
     success: function (data) {
-      let rows = "";
-      $.each(data, function (index, item) {
-        if (!item.isFinalized) {
-          const dateStr = new Date(item.date).toLocaleString();
-          rows += "<tr class='stockSetupID_" + item.id + "'>";
-          rows += "<td class='ticker-cell'>" + item.ticker + "</td>";
-          rows += "<td>" + dateStr + "</td>";
-          rows += "<td class='text-end'>" + Number(item.riskPerShare).toFixed(2) + "</td>";
-          rows += "<td class='text-end'>" + Number(item.rewardPerShare).toFixed(2) + "</td>";
-          rows += "<td class='text-end rr-cell'><strong>" + Number(item.rewardToRisk).toFixed(2) + "</strong></td>";
-          rows += "<td class='text-end'>" + Number(item.takeProfit).toFixed(2) + "</td>";
-          rows += "<td class='text-end'>" + Number(item.stopLoss).toFixed(2) + "</td>";
-          rows += "<td>" + item.signal + "</td>";
-          rows += "</tr>";
-        }
-      });
-      $("#stockSetupTableBody").html(rows);
-
-      const tbody = document.getElementById("stockSetupTableBody");
-      const rowCount = tbody.rows.length;
-      console.log("Total Setups: " + rowCount);
-      document.getElementById("setupCount").innerText = rowCount;
-      updateEmptyState(rowCount);
+      setupData = data || [];
+      renderSetups();
     },
     error: function (xhr) {
       if (xhr.status === 404) {
