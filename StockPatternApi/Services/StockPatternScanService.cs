@@ -120,7 +120,7 @@ public sealed class StockPatternScanService
             .Build();
 
     public static string GetResultsDirectory() =>
-        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "StockPatternAPIBot"));
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "scanHistoryLogs"));
 
     public async Task<ScanResult> ScanAsync(ScanOptions? options = null, CancellationToken cancellationToken = default)
     {
