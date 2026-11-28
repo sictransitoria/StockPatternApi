@@ -3,6 +3,8 @@
   "short_name": "SFS",
   "start_url": "/",
   "display": "standalone",
+  "theme_color": "#0a84ff",
+  "background_color": "#e8ecff",
   "icons": [
     {
       "src": "/favicon.ico",

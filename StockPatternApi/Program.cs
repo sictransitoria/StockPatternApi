@@ -65,4 +65,6 @@ app.UseCors("AllowLocalFrontend"); // Apply CORS policy
 app.UseAuthorization();
 app.MapControllers();
 
+app.MapGet("/api/version", () => Results.Ok(new { version = AppVersion.Number }));
+
 app.Run();
